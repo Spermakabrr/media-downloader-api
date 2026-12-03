@@ -1,93 +1,120 @@
-import asyncio
-from typing import Optional
-from fastapi import FastAPI, HTTPException, Query
-import yt_dlp
+import os
+import subprocess
+import tempfile
+import shutil
+from fastapi import FastAPI, HTTPException, Query, BackgroundTasks
+from fastapi.responses import FileResponse
 
-app = FastAPI(title="Media Extractor API")
+app = FastAPI(title="Media Downloader API")
 
 
-def _extract_media_sync(url: str, mode: str) -> dict:
-    mode_clean = (mode or "best").strip().lower()
-
-    if mode_clean in {"audio", "mp3", "m4a", "sound", "звук", "лише звук"}:
-        fmt = "bestaudio[ext=m4a]/bestaudio/best"
-        media_type = "audio"
-    elif mode_clean in {"1080p", "1080"}:
-        fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best"
-        media_type = "video"
-    elif mode_clean in {"720p", "720"}:
-        fmt = "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best"
-        media_type = "video"
-    elif mode_clean in {"480p", "480"}:
-        fmt = "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best"
-        media_type = "video"
-    else:
-        fmt = "best[ext=mp4]/best"
-        media_type = "video"
-
-    ydl_opts = {
-        "format": fmt,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            )
-        },
-    }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-
-    if not info:
-        raise ValueError("Empty metadata returned by yt-dlp")
-
-    if "entries" in info and info["entries"]:
-        entries = [e for e in info["entries"] if e]
-        if not entries:
-            raise ValueError("No playable entries found")
-        info = entries[0]
-
-    direct_url: Optional[str] = info.get("url")
-
-    if not direct_url and info.get("requested_formats"):
-        for f in reversed(info["requested_formats"]):
-            if f.get("url"):
-                direct_url = f["url"]
-                break
-
-    if not direct_url:
-        raise ValueError("Direct media URL not found")
-
-    return {
-        "ok": True,
-        "url": direct_url,
-        "download_url": direct_url,
-        "type": media_type,
-        "title": info.get("title") or "media",
-        "ext": info.get("ext") or ("m4a" if media_type == "audio" else "mp4"),
-    }
+def cleanup_dir(path: str):
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
 
 
 @app.get("/health")
-async def health():
+def health():
     return {"status": "ok"}
 
 
 @app.get("/download")
-async def download_media(
-    url: str = Query(..., description="Ссылка на видео или медиа"),
-    mode: str = Query("720p", description="Режим качества: 1080p, 720p, 480p, audio"),
+def download_media(
+    background_tasks: BackgroundTasks,
+    url: str = Query(..., description="Media URL"),
+    mode: str = Query("720p", description="1080p, 720p, 480p or audio"),
 ):
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
+    tmp_dir = tempfile.mkdtemp(prefix="dl_")
+    output_template = os.path.join(tmp_dir, "media.%(ext)s")
+
+    base_cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--geo-bypass",
+        "--user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "-o",
+        output_template,
+    ]
+
+    if mode == "audio":
+        cmd = base_cmd + [
+            "-f",
+            "bestaudio/best",
+            "-x",
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "192K",
+            url,
+        ]
+    else:
+        height_map = {
+            "1080p": "1080",
+            "720p": "720",
+            "480p": "480",
+        }
+        max_h = height_map.get(mode, "720")
+        fmt = (
+            f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"best[height<={max_h}][ext=mp4]/"
+            f"bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
+        )
+        cmd = base_cmd + [
+            "-f",
+            fmt,
+            "--merge-output-format",
+            "mp4",
+            url,
+        ]
+
     try:
-        result = await asyncio.to_thread(_extract_media_sync, url, mode)
-        return result
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Failed to extract media: {exc}")
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            raise HTTPException(status_code=500, detail=err_msg[-500:])
+
+        files = [
+            os.path.join(tmp_dir, f)
+            for f in os.listdir(tmp_dir)
+            if os.path.isfile(os.path.join(tmp_dir, f))
+        ]
+        if not files:
+            raise HTTPException(status_code=500, detail="Downloaded file not found")
+
+        target_file = max(files, key=os.path.getsize)
+        background_tasks.add_task(cleanup_dir, tmp_dir)
+
+        if mode == "audio":
+            return FileResponse(
+                path=target_file,
+                media_type="audio/mpeg",
+                filename="audio.mp3",
+            )
+
+        return FileResponse(
+            path=target_file,
+            media_type="video/mp4",
+            filename="video.mp4",
+        )
+
+    except subprocess.TimeoutExpired:
+        cleanup_dir(tmp_dir)
+        raise HTTPException(status_code=504, detail="Download timed out")
+    except HTTPException:
+        cleanup_dir(tmp_dir)
+        raise
+    except Exception as e:
+        cleanup_dir(tmp_dir)
+        raise HTTPException(status_code=500, detail=str(e))
