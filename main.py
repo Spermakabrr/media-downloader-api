@@ -1461,71 +1461,19 @@ def cleanup_dir(path: str):
         pass
 
 
-def build_format_candidates(mode: str) -> list[str]:
+def build_format(mode: str) -> str:
     if mode == "audio":
-        return ["bestaudio/best", "best"]
+        return "bestaudio/best"
     height_map = {
         "1080p": "1080",
         "720p": "720",
         "480p": "480",
     }
     max_h = height_map.get(mode, "720")
-    return [
-        f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_h}][ext=mp4]",
-        f"bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]",
-        "bestvideo+bestaudio/best",
-        "best",
-    ]
-
-
-def run_yt_dlp(
-    url: str,
-    mode: str,
-    output_template: str,
-    cookies_file: str | None,
-    client_name: str,
-    fmt: str,
-) -> subprocess.CompletedProcess:
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--geo-bypass",
-        "--extractor-args",
-        f"youtube:player_client={client_name}",
-        "-o",
-        output_template,
-    ]
-    if PROXY_URL:
-        cmd += ["--proxy", PROXY_URL]
-    if cookies_file:
-        cmd += ["--cookies", cookies_file]
-
-    if mode == "audio":
-        cmd += [
-            "-f",
-            fmt,
-            "-x",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "192K",
-            url,
-        ]
-    else:
-        cmd += [
-            "-f",
-            fmt,
-            "--merge-output-format",
-            "mp4",
-            url,
-        ]
-
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=120,
+    return (
+        f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={max_h}]+bestaudio/"
+        f"best[height<={max_h}]/best"
     )
 
 
@@ -1547,51 +1495,60 @@ def download_media(
     output_template = os.path.join(tmp_dir, "media.%(ext)s")
     cookies_file = ensure_cookies_file()
 
-    clients = ["android", "ios", "web", "tv_embedded"]
-    formats = build_format_candidates(mode)
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--geo-bypass",
+        "--extractor-args",
+        "youtube:player_client=android",
+        "-o",
+        output_template,
+    ]
+    if PROXY_URL:
+        cmd += ["--proxy", PROXY_URL]
+    if cookies_file:
+        cmd += ["--cookies", cookies_file]
 
-    last_error = "yt-dlp failed"
-    downloaded = False
+    if mode == "audio":
+        cmd += [
+            "-f",
+            build_format("audio"),
+            "-x",
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "192K",
+            url,
+        ]
+    else:
+        cmd += [
+            "-f",
+            build_format(mode),
+            "--merge-output-format",
+            "mp4",
+            url,
+        ]
 
     try:
-        for client_name in clients:
-            for fmt in formats:
-                for f in os.listdir(tmp_dir):
-                    try:
-                        os.remove(os.path.join(tmp_dir, f))
-                    except OSError:
-                        pass
-
-                proc = run_yt_dlp(
-                    url=url,
-                    mode=mode,
-                    output_template=output_template,
-                    cookies_file=cookies_file,
-                    client_name=client_name,
-                    fmt=fmt,
-                )
-                if proc.returncode == 0:
-                    files = [
-                        os.path.join(tmp_dir, f)
-                        for f in os.listdir(tmp_dir)
-                        if os.path.isfile(os.path.join(tmp_dir, f))
-                    ]
-                    if files:
-                        downloaded = True
-                        break
-                else:
-                    last_error = (proc.stderr or proc.stdout or last_error).strip()
-            if downloaded:
-                break
-
-        if not downloaded:
-            raise HTTPException(status_code=500, detail=last_error[-500:])
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            raise HTTPException(status_code=500, detail=err_msg[-500:])
 
         files = [
             os.path.join(tmp_dir, f)
             for f in os.listdir(tmp_dir)
             if os.path.isfile(os.path.join(tmp_dir, f))
         ]
+        if not files:
+            raise HTTPException(status_code=500, detail="Downloaded file not found")
+
         target_file = max(files, key=os.path.getsize)
         background_tasks.add_task(cleanup_dir, tmp_dir)
 
