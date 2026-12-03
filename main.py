@@ -1504,20 +1504,9 @@ def download_media(
             url,
         ]
     else:
-        height_map = {
-            "1080p": "1080",
-            "720p": "720",
-            "480p": "480",
-        }
-        max_h = height_map.get(mode, "720")
-        fmt = (
-            f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"best[height<={max_h}][ext=mp4]/"
-            f"bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
-        )
         cmd = base_cmd + [
             "-f",
-            fmt,
+            "bestvideo+bestaudio/best",
             "--merge-output-format",
             "mp4",
             url,
@@ -1567,8 +1556,3 @@ def download_media(
     except Exception as e:
         cleanup_dir(tmp_dir)
         raise HTTPException(status_code=500, detail=str(e))
-```[cite: 1]
-
-### Как проверить
-1. Сохрани файл и дождись статуса **Live** на Render (проверка: в логах деплоя нет ошибок синтаксиса и сервер отвечает на `/health`).
-2. Отправь боту обычную ссылку на YouTube и ссылку на YouTube Shorts (проверка: файл приходит в чат без ошибки `500`).
